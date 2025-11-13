@@ -817,6 +817,28 @@
         </div>
       </section>
 
+      <!-- 어린이보호구역 -->
+      <section class="section">
+        <h2 class="section-title">
+          <span aria-hidden="true">🏫</span>
+          어린이보호구역
+        </h2>
+        
+        <div class="form-group">
+          <button class="btn btn-success" onclick="MapApp.schoolZone.toggle()">
+            구역 표시/숨기기
+          </button>
+        </div>
+        <details>
+          <summary>어린이 보호구역 안내</summary>
+          <div class="content">
+            • 2025년 01월 06일을 기준 자료<br/>
+            • 『경찰청 도시교통정보센터(UTIC)』제공 교통정보<br/>
+            • 초록색 폴리곤으로 보호구역이 표시됩니다
+          </div>
+        </details>
+      </section>
+
       <!-- 데이터 업로드 -->
       <section class="section">
         <h2 class="section-title">
@@ -899,6 +921,8 @@
           vectorSource: null,
           vectorLayer: null,
           clusterSource: null,
+          schoolZoneSource: null,
+          schoolZoneLayer: null,
           clusterLayer: null,
           geojsonSource: null,
           geojsonLayer: null,
@@ -942,6 +966,7 @@
         this.stats = new StatsManager(this);
         this.controls = new MapControls(this);
         this.export = new ExportManager(this);
+        this.schoolZone = new SchoolZoneManager(this);
       }
 
 flyTo(lon, lat, zoom) {
@@ -1011,7 +1036,7 @@ flyTo(lon, lat, zoom) {
           };
 
           this.state.map = new vw.ol3.Map('map', vw.ol3.MapOptions);
-          this.moveToLocation(127.0374, 37.5751, 10); // 서울 중심
+          this.moveToLocation(127.2007, 37.6366, 12);
 
           // 레이어 초기화
           this.initializeLayers();
@@ -1048,9 +1073,18 @@ flyTo(lon, lat, zoom) {
           id: 'geojson_layer'
         });
 
+        // SchoolZone layer
+        this.state.schoolZoneSource = new ol.source.Vector({ features: [] });
+        this.state.schoolZoneLayer = new ol.layer.Vector({
+          source: this.state.schoolZoneSource,
+          id: 'schoolzone_layer',
+          // SchoolZoneManager에서 스타일을 개별 지정하므로 여기서는 생략
+        });
+
         // Add layers to map
         this.state.map.addLayer(this.state.vectorLayer);
         this.state.map.addLayer(this.state.geojsonLayer);
+        this.state.map.addLayer(this.state.schoolZoneLayer);
 
         // Setup hover overlay
         const tooltipElement = document.getElementById('hover-tooltip');
@@ -1191,6 +1225,7 @@ flyTo(lon, lat, zoom) {
           // 기존 레이어들을 다시 지도에 추가해줘야 합니다.
           this.state.map.addLayer(this.state.vectorLayer);
           this.state.map.addLayer(this.state.geojsonLayer);
+          this.state.map.addLayer(this.state.schoolZoneLayer);
           
           // 2. 만약 클러스터 모드가 켜져 있었다면, 클러스터 레이어도 다시 추가합니다.
           if (this.state.useCluster) {
@@ -3751,6 +3786,272 @@ repopulateAllMarkers() {
         this.app.state.geojsonSource.clear();
         this.app.showToast('모든 마커가 제거되었습니다', 'info');
         this.app.stats.refresh();
+      }
+    }
+// =========================================================================
+    // 어린이보호구역 관리자
+    // =========================================================================
+
+    class SchoolZoneManager {
+      constructor(app) {
+        this.app = app;
+        this.isVisible = false;
+        
+        // [!!] API 키를 직접 하드코딩합니다. (가장 중요)
+        this.API_KEY = "wLFYUbvLe2c8KM4MjvNnM9BR3HLvrLnRKdgWliN4TA"; 
+        
+        this.apiUrl = 'http://www.utic.go.kr/guide/getSafeOpenJson.do';
+        this.sidoCd = '41'; // 경기도 코드
+        // [!!] apiKeyElement 관련 코드는 삭제합니다.
+      }
+
+      async toggle() {
+        if (this.isVisible) {
+          this.hide();
+        } else {
+          await this.show();
+        }
+      }
+    
+     getApiKey() { 
+        return this.API_KEY;
+      }
+
+     async show() {
+        if (!this.app.state.schoolZoneLayer) return;
+
+        try {
+          const apiKey = this.getApiKey(); // [!!] 수정된 getApiKey() 함수를 사용합니다.
+
+          if (!apiKey) { // [!!] (선택적) 혹시 모를 상황 대비, 하드코딩된 키가 없을 경우의 대비책만 남깁니다.
+            this.app.showToast('데이터 로드에 필요한 API 키를 찾을 수 없습니다.', 'error');
+            return;
+          }
+
+          this.app.showToast('어린이보호구역 데이터를 불러오는 중...', 'info');
+          
+          const url = `${this.apiUrl}?key=${encodeURIComponent(apiKey)}&sidoCd=${this.sidoCd}`;
+          
+          console.log('API 요청 URL:', url);
+          
+          let data;
+          try {
+            const response = await fetch(url, { 
+              method: 'GET', 
+              mode: 'cors',
+              cache: 'no-store' 
+            });
+            
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`);
+            }
+            
+            data = await response.json();
+            console.log('API 응답 데이터:', data);
+            
+          } catch (err) {
+            console.log('CORS 오류, JSONP 시도...', err);
+            data = await this.jsonp(url, 'callback');
+            console.log('JSONP 응답 데이터:', data);
+          }
+
+          const features = this.parseSchoolZoneData(data);
+          
+          if (features.length === 0) {
+            this.app.showToast('어린이보호구역 데이터가 없거나 파싱에 실패했습니다', 'warning');
+            console.warn('파싱된 피처가 없습니다. API 응답을 확인하세요:', data);
+            return;
+          }
+
+          this.app.state.schoolZoneSource.clear();
+
+          features.forEach(feature => {
+            this.app.state.schoolZoneSource.addFeature(feature);
+          });
+
+          this.isVisible = true;
+          this.app.showToast(`어린이보호구역 ${features.length}개가 표시되었습니다`, 'success');
+          
+          try {
+            localStorage.setItem('schoolzone_api_key', apiKey);
+          } catch (e) {
+            console.log('API 키 저장 실패:', e);
+          }
+
+        } catch (error) {
+          console.error('어린이보호구역 로드 상세 오류:', error);
+          this.app.handleError(error, '어린이보호구역 로드 실패');
+        }
+      }
+
+      parseSchoolZoneData(data) {
+        const features = [];
+
+        try {
+          const items = data?.data || data?.items || data || [];
+          
+          if (!Array.isArray(items)) {
+            console.warn('어린이보호구역 데이터 형식이 올바르지 않습니다:', data);
+            return features;
+          }
+
+          items.forEach((item, index) => {
+            try {
+              const coordinates = this.parseCoordinates(item);
+              
+              if (!coordinates || coordinates.length === 0) {
+                return;
+              }
+
+              const polygon = new ol.geom.Polygon([coordinates]);
+              
+              const feature = new ol.Feature({
+                geometry: polygon
+              });
+
+              // [!!] API 예제에 맞는 FCLTY_NM, ADDR, LADDR을 맨 앞에 추가
+              const schoolName = item.FCLTY_NM || item.school_nm || item.schoolName || item.name || `보호구역 ${index + 1}`;
+              const address = item.ADDR || item.LADDR || item.addr || item.address || item.road_addr || '';
+              
+              feature.set('title', schoolName);
+              
+              feature.set('title', schoolName);
+              feature.set('category', '어린이보호구역');
+              feature.set('info', {
+                '학교명': schoolName,
+                '주소': address,
+                '구역유형': item.zone_type || '어린이보호구역',
+                '지정일자': item.desig_date || item.date || ''
+              });
+
+              feature.setStyle(new ol.style.Style({
+                fill: new ol.style.Fill({
+                  color: 'rgba(76, 175, 80, 0.2)' // [!!] 반투명 초록색 (fill)
+                }),
+                stroke: new ol.style.Stroke({
+                  color: '#4CAF50', // [!!] 진한 초록색 (stroke/테두리)
+                  width: 3
+                })
+              }));
+
+              features.push(feature);
+
+            } catch (err) {
+              console.warn('어린이보호구역 파싱 오류:', err, item);
+            }
+          });
+
+        } catch (error) {
+          console.error('어린이보호구역 데이터 파싱 실패:', error);
+        }
+
+        return features;
+      }
+
+      parseCoordinates(item) {
+        const coordinates = [];
+
+        try {
+          let coords = item.coordinates || item.coords || item.polygon || item.geometry;
+
+          if (!coords) {
+            if (item.GEOM) {
+              coords = this.parseWKT(item.GEOM);
+            } else if (item.latlng || item.latlon) {
+              coords = this.parseLatLngString(item.latlng || item.latlon);
+            }
+          }
+
+          if (Array.isArray(coords)) {
+            coords.forEach(coord => {
+              let lon, lat;
+              
+              if (Array.isArray(coord) && coord.length >= 2) {
+                [lon, lat] = coord;
+              } else if (coord.lon !== undefined && coord.lat !== undefined) {
+                lon = coord.lon;
+                lat = coord.lat;
+              } else if (coord.x !== undefined && coord.y !== undefined) {
+                lon = coord.x;
+                lat = coord.y;
+              }
+
+              if (isFinite(lon) && isFinite(lat)) {
+                coordinates.push(
+                  ol.proj.transform(
+                    [parseFloat(lon), parseFloat(lat)],
+                    this.app.CONSTANTS.EPSG4326,
+                    this.app.CONSTANTS.EPSG3857
+                  )
+                );
+              }
+            });
+          }
+
+        } catch (error) {
+          console.warn('좌표 파싱 오류:', error, item);
+        }
+
+        return coordinates;
+      }
+
+      parseWKT(wkt) {
+        const coords = [];
+        const match = wkt.match(/POLYGON\s*\(\((.*?)\)\)/i);
+        
+        if (match) {
+          const pairs = match[1].split(',');
+          pairs.forEach(pair => {
+            const [lon, lat] = pair.trim().split(/\s+/);
+            if (isFinite(lon) && isFinite(lat)) {
+              coords.push([parseFloat(lon), parseFloat(lat)]);
+            }
+          });
+        }
+        
+        return coords;
+      }
+
+      parseLatLngString(str) {
+        const coords = [];
+        const pairs = str.split(';');
+        
+        pairs.forEach(pair => {
+          const [lon, lat] = pair.split(',');
+          if (isFinite(lon) && isFinite(lat)) {
+            coords.push([parseFloat(lon), parseFloat(lat)]);
+          }
+        });
+        
+        return coords;
+      }
+
+      hide() {
+        this.app.state.schoolZoneSource.clear();
+        this.isVisible = false;
+        this.app.showToast('어린이보호구역이 숨겨졌습니다', 'info');
+      }
+
+      jsonp(url, callback) {
+        return new Promise((resolve, reject) => {
+          const cbName = callback + Math.random().toString(36).substring(2, 9);
+          const script = document.createElement('script');
+          
+          window[cbName] = (data) => {
+            delete window[cbName];
+            document.body.removeChild(script);
+            resolve(data);
+          };
+          
+          script.onerror = () => {
+            delete window[cbName];
+            document.body.removeChild(script);
+            reject(new Error('JSONP 요청 실패'));
+          };
+          
+          script.src = url + (url.indexOf('?') >= 0 ? '&' : '?') + callback + '=' + cbName;
+          document.body.appendChild(script);
+        });
       }
     }
 
